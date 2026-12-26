@@ -10,10 +10,10 @@ from moto import mock_aws
 
 from src.tle_fetch.handler import (
     TLE_TTL_SECONDS,
-    archive_raw_tle,
+    archive_raw_gp,
     handler,
+    parse_gp_csv,
     parse_satcat,
-    parse_tle,
     write_satellites,
 )
 
@@ -48,42 +48,84 @@ SAMPLE_SATCAT_JSON = json.dumps(
     ]
 )
 
-SAMPLE_TLE = """ISS (ZARYA)
-1 25544U 98067A   26191.50000000  .00016717  00000-0  10270-3 0  9008
-2 25544  51.6423 339.8700 0007417  17.6667  85.6479 15.50423408123456
-CSS (TIANHE)
-1 48274U 21035A   26191.50000000  .00025000  00000-0  25000-3 0  9005
-2 48274  41.4750  10.0000 0001000 100.0000 260.0000 15.60000000123456
-"""
+# Real `stations` rows from CelesTrak's OMM CSV (2026-12-26). CRLF, as
+# CelesTrak sends it.
+OMM_HEADER = (
+    "OBJECT_NAME,OBJECT_ID,EPOCH,MEAN_MOTION,ECCENTRICITY,INCLINATION,"
+    "RA_OF_ASC_NODE,ARG_OF_PERICENTER,MEAN_ANOMALY,EPHEMERIS_TYPE,"
+    "CLASSIFICATION_TYPE,NORAD_CAT_ID,ELEMENT_SET_NO,REV_AT_EPOCH,BSTAR,"
+    "MEAN_MOTION_DOT,MEAN_MOTION_DDOT"
+)
+ISS_ROW = "ISS (ZARYA),1998-067A,2026-12-26T11:25:49.171584,15.50004872,.0006659,51.6329,68.3480,169.8161,190.2963,0,U,25544,999,60156,.99115E-4,.5206E-4,0"
+TIANHE_ROW = "CSS (TIANHE),2021-035A,2026-12-25T17:31:34.987584,15.59449993,.00056118,41.4681,237.9542,134.9924,225.1370,0,U,48274,999,32308,.12570584E-3,.992E-4,0"
+# 6-digit catalog number: one of the objects FORMAT=tle silently drops.
+SOYUZ_ROW = "SOYUZ-MS 29,2026-162A,2026-12-25T16:51:43.133184,15.49996160,.00066468,51.6324,72.1812,167.1757,192.9402,0,U,100057,999,60295,.11918023E-3,.6352E-4,0"
+
+SAMPLE_CSV = "\r\n".join([OMM_HEADER, ISS_ROW, TIANHE_ROW]) + "\r\n"
 
 
-def test_parse_tle_extracts_norad_id_and_lines():
-    satellites = parse_tle(SAMPLE_TLE)
+def test_parse_gp_csv_extracts_norad_id_and_lines():
+    satellites = parse_gp_csv(SAMPLE_CSV)
 
     assert len(satellites) == 2
     assert satellites[0]["norad_id"] == "25544"
     assert satellites[0]["name"] == "ISS (ZARYA)"
     assert satellites[1]["norad_id"] == "48274"
+    # sgp4's export of this element set, pinned so a library upgrade that
+    # changes the TLE it writes (columns, exponent fields, checksum) fails
+    # here instead of in production.
+    assert satellites[0]["line1"] == (
+        "1 25544U 98067A   26360.47626356  .00005206  00000-0  99115-4 0  9998"
+    )
+    assert satellites[0]["line2"] == (
+        "2 25544  51.6329  68.3480 0006659 169.8161 190.2963 15.50004872601565"
+    )
 
 
-def test_parse_tle_ignores_trailing_blank_lines():
-    satellites = parse_tle(SAMPLE_TLE + "\n\n")
+def test_parse_gp_csv_keeps_6_digit_objects_as_alpha5():
+    satellites = parse_gp_csv("\r\n".join([OMM_HEADER, SOYUZ_ROW]))
 
-    assert len(satellites) == 2
+    assert len(satellites) == 1
+    soyuz = satellites[0]
+    assert soyuz["norad_id"] == "100057"
+    assert soyuz["line1"].startswith("1 A0057U 26162A ")
+    assert soyuz["line2"].startswith("2 A0057 ")
+
+    # The alerts Lambda's reader (Skyfield) decodes Alpha-5 back to 100057.
+    from skyfield.api import EarthSatellite, load
+
+    sat = EarthSatellite(soyuz["line1"], soyuz["line2"], soyuz["name"], load.timescale())
+    assert sat.model.satnum == 100057
+
+
+def test_parse_gp_csv_pads_short_ids_to_the_existing_pk():
+    row = TIANHE_ROW.replace(",48274,", ",694,").replace("CSS (TIANHE)", "SOME DEBRIS")
+    satellites = parse_gp_csv("\n".join([OMM_HEADER, row]))
+
+    # Phase 1 keyed items on line1[2:7], i.e. "00694", so the CSV path
+    # must produce the same pk or every low-numbered object would duplicate.
+    assert satellites[0]["norad_id"] == "00694"
+
+
+def test_parse_gp_csv_skips_a_bad_row_without_failing_the_group():
+    bad = ISS_ROW.replace("15.50004872", "not-a-number")
+    satellites = parse_gp_csv("\n".join([OMM_HEADER, bad, TIANHE_ROW]))
+
+    assert [s["norad_id"] for s in satellites] == ["48274"]
 
 
 @mock_aws
-def test_archive_raw_tle_writes_to_s3():
+def test_archive_raw_gp_writes_to_s3():
     s3 = boto3.client("s3", region_name="us-east-1")
     s3.create_bucket(Bucket="test-bucket")
 
-    key = archive_raw_tle(
-        s3, "test-bucket", "stations", SAMPLE_TLE, "2026-07-10T12:00:00+00:00"
+    key = archive_raw_gp(
+        s3, "test-bucket", "stations", SAMPLE_CSV, "2026-07-10T12:00:00+00:00"
     )
 
     body = s3.get_object(Bucket="test-bucket", Key=key)["Body"].read().decode("utf-8")
-    assert body == SAMPLE_TLE
-    assert key == "raw/stations/2026-07-10T12:00:00+00:00.tle"
+    assert body == SAMPLE_CSV
+    assert key == "raw/stations/2026-07-10T12:00:00+00:00.csv"
 
 
 @mock_aws
@@ -102,7 +144,7 @@ def test_write_satellites_puts_items_in_dynamodb():
         BillingMode="PAY_PER_REQUEST",
     )
 
-    satellites = parse_tle(SAMPLE_TLE)
+    satellites = parse_gp_csv(SAMPLE_CSV)
     before = int(time.time())
     write_satellites(table, satellites, "2026-07-10T12:00:00+00:00", "stations")
     after = int(time.time())
@@ -176,7 +218,7 @@ def test_handler_end_to_end(monkeypatch):
     )
 
     with patch(
-        "src.tle_fetch.handler.fetch_tle_text", return_value=SAMPLE_TLE
+        "src.tle_fetch.handler.fetch_gp_text", return_value=SAMPLE_CSV
     ), NO_SATCAT:
         response = handler({}, None)
 
@@ -190,10 +232,10 @@ def test_handler_end_to_end(monkeypatch):
     assert body["satcat_matched"] == {"stations": 0}
 
 
-OTHER_SAMPLE_TLE = """STARLINK-1007
-1 44713U 19074A   26191.50000000  .00001000  00000-0  10000-3 0  9001
-2 44713  53.0000 100.0000 0001000  90.0000 270.0000 15.06000000123456
-"""
+OTHER_SAMPLE_CSV = "\r\n".join([
+    OMM_HEADER,
+    "STARLINK-1007,2019-074A,2026-12-25T12:00:00.000000,15.06000000,.0001000,53.0000,100.0000,90.0000,270.0000,0,U,44713,999,12345,.10000E-3,.1000E-4,0",
+])
 
 
 @mock_aws
@@ -220,9 +262,9 @@ def test_handler_fetches_and_tags_multiple_groups(monkeypatch):
     )
 
     def fake_fetch(url):
-        return OTHER_SAMPLE_TLE if "GROUP=starlink" in url else SAMPLE_TLE
+        return OTHER_SAMPLE_CSV if "GROUP=starlink" in url else SAMPLE_CSV
 
-    with patch("src.tle_fetch.handler.fetch_tle_text", side_effect=fake_fetch), NO_SATCAT:
+    with patch("src.tle_fetch.handler.fetch_gp_text", side_effect=fake_fetch), NO_SATCAT:
         response = handler({}, None)
 
     body = json.loads(response["body"])
@@ -239,16 +281,28 @@ def test_handler_fetches_and_tags_multiple_groups(monkeypatch):
 
     s3_keys = {obj["Key"] for obj in s3.list_objects_v2(Bucket="test-bucket")["Contents"]}
     assert s3_keys == {
-        f"raw/stations/{body['fetched_at']}.tle",
-        f"raw/starlink/{body['fetched_at']}.tle",
+        f"raw/stations/{body['fetched_at']}.csv",
+        f"raw/starlink/{body['fetched_at']}.csv",
     }
 
 
-def test_handler_raises_on_empty_tle_response(monkeypatch):
+def test_handler_raises_on_empty_response(monkeypatch):
     monkeypatch.setenv("TABLE_NAME", "test-table")
     monkeypatch.setenv("BUCKET_NAME", "test-bucket")
 
-    with patch("src.tle_fetch.handler.fetch_tle_text", return_value=""):
+    with patch("src.tle_fetch.handler.fetch_gp_text", return_value=""):
+        with pytest.raises(ValueError):
+            handler({}, None)
+
+
+def test_handler_raises_on_celestrak_plain_text_notice(monkeypatch):
+    # CelesTrak returns HTTP 200 with a plain-text notice when re-fetched
+    # inside its 2h window — must fail loudly, not write an empty group.
+    monkeypatch.setenv("TABLE_NAME", "test-table")
+    monkeypatch.setenv("BUCKET_NAME", "test-bucket")
+
+    notice = "GP data has not updated since your last successful download."
+    with patch("src.tle_fetch.handler.fetch_gp_text", return_value=notice):
         with pytest.raises(ValueError):
             handler({}, None)
 
@@ -257,7 +311,7 @@ def test_parse_satcat_decodes_known_codes_and_pads_norad_id():
     satcat_by_id = parse_satcat(SAMPLE_SATCAT_JSON)
 
     # 694, not "00694", comes back from CelesTrak's JSON — parse_satcat has
-    # to zero-pad to match parse_tle()'s zero-padded line1[2:7] keys.
+    # to zero-pad to match parse_gp_csv()'s zero-padded catalog keys.
     assert set(satcat_by_id.keys()) == {"25544", "00694"}
     assert satcat_by_id["25544"] == {
         "object_type": "Payload",
@@ -311,7 +365,7 @@ def test_write_satellites_merges_satcat_fields_including_decimal_rcs():
         BillingMode="PAY_PER_REQUEST",
     )
 
-    satellites = parse_tle(SAMPLE_TLE)  # ISS (ZARYA)=25544, CSS (TIANHE)=48274
+    satellites = parse_gp_csv(SAMPLE_CSV)  # ISS (ZARYA)=25544, CSS (TIANHE)=48274
     satcat_by_id = parse_satcat(SAMPLE_SATCAT_JSON)  # only covers 25544
     write_satellites(table, satellites, "2026-07-10T12:00:00+00:00", "stations", satcat_by_id)
 
@@ -353,7 +407,7 @@ def test_handler_merges_satcat_when_fetch_succeeds(monkeypatch):
     )
 
     with patch(
-        "src.tle_fetch.handler.fetch_tle_text", return_value=SAMPLE_TLE
+        "src.tle_fetch.handler.fetch_gp_text", return_value=SAMPLE_CSV
     ), patch(
         "src.tle_fetch.handler.fetch_satcat_text", return_value=SAMPLE_SATCAT_JSON
     ):

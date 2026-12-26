@@ -1,3 +1,4 @@
+import io
 import json
 import os
 import urllib.error
@@ -6,11 +7,30 @@ from datetime import datetime, timezone
 from decimal import Decimal
 
 import boto3
+# From the sattrack-skyfield layer (sgp4 is one of Skyfield's own pinned
+# deps). Only the pure-Python OMM parser and TLE exporter are used here,
+# plus Satrec to hold the elements; nothing imports numpy.
+from sgp4 import exporter, omm
+from sgp4.api import Satrec
 
 from tle_fetch.celestrak_codes import OBJECT_TYPE_LABELS, OWNER_LABELS
 
+# OMM as CSV, not FORMAT=tle. NORAD catalog numbers passed 99999 on
+# 2026-07-11, and CelesTrak's TLE output silently omits every object with a
+# 6-digit number. Live check 2026-12-26: `stations` had 11 objects as TLE
+# and 17 as CSV; the six missing were the newest crewed and cargo vehicles
+# (Crew Dragon 13, Soyuz MS-29, Shenzhou-24...). Starlink launches since
+# July are missing the same way.
+#
+# The catalog still stores line1/line2, so the API, the alerts Lambda and
+# the browser need no change: parse_gp_csv() re-exports each OMM record as
+# a TLE, writing 6-digit numbers in Alpha-5 form (100057 -> "A0057", the
+# Space Force interim scheme, good to 339999). sgp4, Skyfield and
+# satellite.js all read Alpha-5. Storing OMM fields instead was rejected on
+# size: GET /satellites is already ~3.8 MB for ~11k objects, and OMM's
+# keyed fields would push it toward Lambda's 6 MB response limit.
 CELESTRAK_URL_TEMPLATE = (
-    "https://celestrak.org/NORAD/elements/gp.php?GROUP={group}&FORMAT=tle"
+    "https://celestrak.org/NORAD/elements/gp.php?GROUP={group}&FORMAT=csv"
 )
 
 # Backlog: enrich the bare TLE catalog with real CelesTrak SATCAT facts
@@ -31,7 +51,7 @@ SATCAT_URL_TEMPLATE = "https://celestrak.org/satcat/records.php?GROUP={group}&FO
 TLE_TTL_SECONDS = 7 * 24 * 60 * 60
 
 
-def fetch_tle_text(url: str) -> str:
+def fetch_gp_text(url: str) -> str:
     with urllib.request.urlopen(url, timeout=10) as response:
         return response.read().decode("utf-8")
 
@@ -42,8 +62,8 @@ def fetch_satcat_text(url: str) -> str:
 
 
 def parse_satcat(raw_json: str) -> dict[str, dict]:
-    """Keyed by the same zero-padded 5-digit NORAD id parse_tle() derives
-    from each TLE's line1[2:7] — SATCAT's NORAD_CAT_ID comes back as a bare
+    """Keyed by the same zero-padded NORAD id parse_gp_csv() uses as the
+    catalog pk — SATCAT's NORAD_CAT_ID comes back as a bare
     JSON integer (e.g. 694, not "00694"), so this is the one place that
     padding has to be applied or every catalog number under 10000 would
     silently fail to match its TLE item."""
@@ -63,24 +83,46 @@ def parse_satcat(raw_json: str) -> dict[str, dict]:
     return satcat_by_id
 
 
-def parse_tle(raw_text: str) -> list[dict]:
-    lines = [line.rstrip() for line in raw_text.strip().splitlines()]
+def parse_gp_csv(raw_csv: str) -> list[dict]:
+    """CelesTrak OMM CSV -> [{norad_id, name, line1, line2}].
+
+    norad_id is zero-padded to 5 digits, the same pk the catalog has used
+    since Phase 1 (line1[2:7] of a TLE), so existing items are overwritten
+    in place rather than duplicated. A 6-digit id is already 6 wide.
+
+    A row sgp4 can't turn into a TLE (malformed, or a catalog number past
+    Alpha-5's 339999) is skipped and counted in the log rather than failing
+    the whole group.
+    """
+    rows = list(omm.parse_csv(io.StringIO(raw_csv.strip())))
     satellites = []
-    for i in range(0, len(lines) - 2, 3):
-        name, line1, line2 = lines[i], lines[i + 1], lines[i + 2]
+    skipped = 0
+    for row in rows:
+        try:
+            satrec = Satrec()
+            omm.initialize(satrec, row)
+            line1, line2 = exporter.export_tle(satrec)
+        except (KeyError, ValueError, TypeError) as exc:
+            skipped += 1
+            print(f"skipping OMM row {row.get('NORAD_CAT_ID')!r}: {exc}")
+            continue
         satellites.append(
             {
-                "norad_id": line1[2:7].strip(),
-                "name": name.strip(),
+                "norad_id": str(int(row["NORAD_CAT_ID"])).zfill(5),
+                "name": row["OBJECT_NAME"].strip(),
                 "line1": line1,
                 "line2": line2,
             }
         )
+    if skipped:
+        print(f"skipped {skipped} of {len(rows)} OMM rows")
     return satellites
 
 
-def archive_raw_tle(s3_client, bucket_name, group, raw_text, fetched_at):
-    key = f"raw/{group}/{fetched_at}.tle"
+def archive_raw_gp(s3_client, bucket_name, group, raw_text, fetched_at):
+    # Archived exactly as CelesTrak sent it (CSV), not as the re-exported
+    # TLEs, so the archive stays a faithful record of the source.
+    key = f"raw/{group}/{fetched_at}.csv"
     s3_client.put_object(Bucket=bucket_name, Key=key, Body=raw_text.encode("utf-8"))
     return key
 
@@ -145,11 +187,14 @@ def handler(event, context):
     archive_keys = {}
     for group in groups:
         url = CELESTRAK_URL_TEMPLATE.format(group=group)
-        raw_text = fetch_tle_text(url)
-        satellites = parse_tle(raw_text)
+        raw_text = fetch_gp_text(url)
+        # CelesTrak answers some failures with HTTP 200 and a plain-text
+        # notice (unknown group, or re-fetched inside its 2h window). Without
+        # the OMM header that parses to no rows and fails the check below.
+        satellites = parse_gp_csv(raw_text) if raw_text.startswith("OBJECT_NAME,") else []
 
         if not satellites:
-            raise ValueError(f"CelesTrak returned no TLEs for group '{group}'")
+            raise ValueError(f"CelesTrak returned no element sets for group '{group}'")
 
         # Best-effort and isolated from the TLE fetch above: SATCAT is a
         # separate CelesTrak endpoint with its own uptime, and losing
@@ -166,7 +211,7 @@ def handler(event, context):
         # Archive and write per group, immediately — if a later group's
         # fetch fails, earlier groups' data has already landed rather
         # than being discarded by a single merged write at the end.
-        archive_keys[group] = archive_raw_tle(s3_client, bucket_name, group, raw_text, fetched_at)
+        archive_keys[group] = archive_raw_gp(s3_client, bucket_name, group, raw_text, fetched_at)
         write_satellites(table, satellites, fetched_at, group, satcat_by_id)
         per_group[group] = len(satellites)
 
