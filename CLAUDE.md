@@ -580,6 +580,22 @@ Estimates are Derek's own, evening/weekend pace with Claude Code.
   have the identical gap, untested. Needs the registry side fixed before
   this PR (or `orbital-watch`'s equivalent) can merge.
 
+- **6-digit NORAD fix, 2026-12-26 (branch `fix/celestrak-omm`):**
+  catalog numbers passed 99999 on 2026-07-11 and CelesTrak's `FORMAT=tle`
+  silently drops every object past it (`stations`: 11 as TLE vs 17 as
+  CSV; Starlink launches since July missing the same way).
+  `sattrack-tle-fetcher` now fetches `FORMAT=csv` (OMM) and re-exports
+  each row as a TLE with sgp4, writing 6-digit numbers in **Alpha-5**
+  (`100057` → `A0057`, valid to 339999). The DynamoDB item shape, the API
+  and every reader are unchanged; Skyfield and satellite.js 7.1.0 both
+  read Alpha-5 (checked: positions within 7 m of the OMM). pk stays
+  zero-padded (`00694`), so existing items update in place. The Lambda
+  now attaches the existing `sattrack-skyfield` layer, for sgp4 only.
+  Raw archive objects are now `raw/<group>/<ts>.csv`. Storing OMM fields
+  instead of TLE lines was rejected: `GET /satellites` is already ~3.8 MB
+  and would approach Lambda's 6 MB response limit. That limit is still the
+  ceiling as Starlink grows.
+
 ### Owner Prerequisites (not build tasks)
 - ~~Create GitHub repo `MacGotHub/satellite-tracker`~~ — done 2026-07-18,
   history pushed (was local-only for two days)
