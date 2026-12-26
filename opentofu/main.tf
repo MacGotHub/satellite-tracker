@@ -213,6 +213,12 @@ resource "aws_lambda_function" "tle_fetcher" {
   memory_size      = 256
   filename         = data.archive_file.tle_fetcher.output_path
   source_code_hash = data.archive_file.tle_fetcher.output_base64sha256
+  # For sgp4 only (OMM CSV -> TLE, with Alpha-5 for 6-digit catalog
+  # numbers — see src/tle_fetch/handler.py). Reuses the existing layer
+  # rather than vendoring sgp4 into this zip, per CLAUDE.md. The handler
+  # never imports skyfield/numpy, so the larger layer costs only a
+  # slightly slower cold start on a function that runs every 2h.
+  layers = [aws_lambda_layer_version.skyfield.arn]
 
   environment {
     variables = {
