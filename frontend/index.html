@@ -50,6 +50,33 @@
         <ol id="overhead-list"></ol>
       </section>
 
+      <!-- Moon planner (moon.js + moon_panel.js). A <details> so it stays
+           collapsed, and its astronomy library unloaded, until opened. -->
+      <details id="moon-planner">
+        <summary>Moon planner: full-moon rises &amp; sets</summary>
+        <p class="moon-hint">Evening moonrises around each full moon at your
+          observer location, rated for rising over the water between sunset
+          and 2 AM. Computed in your browser.</p>
+        <label class="moon-control">Ocean is to the
+          <select id="moon-arc">
+            <option value="east">East (Atlantic, e.g. South Florida)</option>
+            <option value="west">West (Pacific / Gulf coast)</option>
+            <option value="south">South</option>
+            <option value="north">North</option>
+            <option value="any">Any direction</option>
+          </select>
+        </label>
+        <label class="moon-control">Look ahead
+          <select id="moon-count">
+            <option value="3">3 full moons</option>
+            <option value="6">6 full moons</option>
+            <option value="13">12 months</option>
+          </select>
+        </label>
+        <p id="moon-status"></p>
+        <div id="moon-list"></div>
+      </details>
+
       <p id="weather-credit">Cloud cover (next 48h):
         <a href="https://open-meteo.com" target="_blank" rel="noopener">Open-Meteo.com</a>
         (CC BY 4.0)</p>
