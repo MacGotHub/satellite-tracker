@@ -580,6 +580,29 @@ Estimates are Derek's own, evening/weekend pace with Claude Code.
   have the identical gap, untested. Needs the registry side fixed before
   this PR (or `orbital-watch`'s equivalent) can merge.
 
+- **Moon planner, Phase 1 (branch `feature/moon-planner`, 2026-12-26,
+  not yet merged):** prompted by missing the 2026-12-23 supermoon rising
+  over the Atlantic at dinner time. New `frontend/moon.js` (pure math, with
+  Astronomy Engine 2.1.19 passed in so a local Node check can use the npm
+  copy) and `frontend/moon_panel.js` (a lazily loaded `<details>` panel in
+  `#observer`, which loads the library only when opened). For the next N
+  full moons it lists nights -2..+2 with sunset, moonrise/moonset and
+  bearing, rated "best" (rises over the ocean arc within 45 min of sunset),
+  "good" (rises over the ocean between sunset - 60 min and 2 AM local, or a
+  dawn moonset over the ocean), or "none". Supermoon = closer than 362,000
+  km. Times are in the observer's zone via Open-Meteo `timezone=auto`, with
+  a browser-zone fallback that says so on screen. Per-night `.ics` export
+  carries 21-day ("book a table") and 7-day ("check clouds") alarms.
+  Verified: Node check against known events (Dec 23 2026 Fort Lauderdale
+  moonrise 5:13 PM ET, 59°, rated best; the DST week; Cabo with the west
+  arc picks dawn moonsets; polar latitude returns no nights rather than
+  crashing), plus a local browser run with no console errors. Coordinates
+  go only to Open-Meteo, never this project's API. **Next:** Phase 2 = add
+  moon events to the `sattrack-alerts` 5 PM digest at 21 and 7 days out
+  (Skyfield already in that layer). Phase 3 = public subscribers (SES
+  double opt-in, coordinates rounded to 0.1°, unsubscribe, bot
+  protection): deliberately deferred.
+
 ### Owner Prerequisites (not build tasks)
 - ~~Create GitHub repo `MacGotHub/satellite-tracker`~~ — done 2026-07-18,
   history pushed (was local-only for two days)
