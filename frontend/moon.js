@@ -237,6 +237,49 @@ export function createMoonPlanner(Astronomy) {
   return { planFullMoons, moonDistanceKm };
 }
 
+/* ---------- cloud go/no-go ---------- */
+
+// Judged on LOW cloud (below ~2 km): that's the bank sitting on the
+// horizon that swallows a moonrise. High cirrus can cover most of the sky
+// and the moon still shines through it, so total cover alone would call
+// plenty of good nights "cloudy". Total is still shown for context.
+const CLOUD_CLEAR_MAX_PCT = 25;
+const CLOUD_IFFY_MAX_PCT = 60;
+// Forecast skill falls off fast after a week; past this, say so.
+const CLOUD_CONFIDENT_DAYS = 7;
+// Hourly data: use the nearest hour only if it is this close.
+const CLOUD_MAX_GAP_MS = 90 * MS_PER_MIN;
+
+/**
+ * Cloud outlook at one instant from an Open-Meteo hourly block fetched
+ * with timeformat=unixtime ({ time: [s], cloud_cover: [%],
+ * cloud_cover_low: [%] }). Returns null outside the forecast (Open-Meteo
+ * goes ~16 days out), so a far-off night never shows a guess.
+ */
+export function cloudOutlook(hourly, at, now = new Date()) {
+  if (!hourly?.time?.length) return null;
+  const target = at.getTime();
+  let best = -1;
+  let bestGap = Infinity;
+  for (let i = 0; i < hourly.time.length; i++) {
+    const gap = Math.abs(hourly.time[i] * 1000 - target);
+    if (gap < bestGap) { bestGap = gap; best = i; }
+  }
+  if (bestGap > CLOUD_MAX_GAP_MS) return null;
+  const low = hourly.cloud_cover_low?.[best];
+  const total = hourly.cloud_cover?.[best];
+  if (!Number.isFinite(low)) return null;
+  const verdict = low <= CLOUD_CLEAR_MAX_PCT ? "clear"
+    : low <= CLOUD_IFFY_MAX_PCT ? "iffy" : "blocked";
+  const daysOut = (target - now.getTime()) / 86_400_000;
+  return {
+    low,
+    total: Number.isFinite(total) ? total : null,
+    verdict,
+    longRange: daysOut > CLOUD_CONFIDENT_DAYS,
+  };
+}
+
 /* ---------- calendar export ---------- */
 
 function icsStamp(date) {

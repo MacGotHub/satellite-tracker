@@ -32,6 +32,9 @@ locals {
   digest_lookahead_hours       = 72
   digest_schedule_cron         = "cron(0 17 * * ? *)" # 5 PM America/New_York (set on the schedule)
   observer_ssm_parameter       = "/sattrack/observer" # SecureString "lat,lon", created out-of-band
+  # Moon notes in the digest (shared/moon.py): which way the water is from
+  # the observer. east = Atlantic coast; see OCEAN_ARCS for the others.
+  moon_ocean_arc = "east"
 
   # Phase 5 — GitHub OIDC trust policy scoping. GitHub's token `sub` claim
   # for this repo comes back as `repo:MacGotHub@188585672/satellite-tracker@1305326446:...`
