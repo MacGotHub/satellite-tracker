@@ -19,6 +19,7 @@ import {
   isNotableSatellite,
 } from "./satellite_info.js";
 import { createRadarLayer } from "./radar.js";
+import { createMoonPanel } from "./moon_panel.js";
 
 const config = window.SATTRACK_CONFIG || {};
 const API = (config.apiBaseUrl || "").replace(/\/$/, "");
@@ -547,10 +548,16 @@ const OBS_GEOLOCATE_DEFAULT_LABEL = obsGeolocateButton.textContent;
 
 let activeObserver = null; // { lat, lon, source }
 
+// Created here, before anything can call setActiveObserver(), so the
+// persisted location at startup reaches it too. It does no work (no
+// library load, no fetch) until its panel is opened.
+const moonPanel = createMoonPanel();
+
 function setActiveObserver(lat, lon, source) {
   activeObserver = { lat, lon, source };
   localStorage.setItem(OBSERVER_STORAGE_KEY, JSON.stringify(activeObserver));
   obsActiveEl.textContent = `Observer: ${lat.toFixed(3)}°, ${lon.toFixed(3)}° (${source})`;
+  moonPanel.setObserver(lat, lon);
   // Fire-and-forget — ensureWeather() is defined further down but is a
   // hoisted function declaration, and this only ever actually runs later
   // (a click handler, or loadPersistedObserver() at startup), by which

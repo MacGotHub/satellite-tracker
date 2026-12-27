@@ -218,6 +218,42 @@ html, body, #globe {
 #overhead-list { margin: 8px 0 0; padding-left: 18px; }
 #overhead-list li { margin-bottom: 8px; line-height: 1.35; }
 
+/* Moon planner — same type scale and dim color as the passes list. */
+#moon-planner { margin: 14px 0 0; }
+#moon-planner summary { cursor: pointer; font-size: 0.9rem; font-weight: bold; }
+.moon-hint, #moon-status { color: #8fa3b8; font-size: 0.75rem; margin: 6px 0; line-height: 1.35; }
+.moon-control { display: block; font-size: 0.75rem; color: #8fa3b8; margin: 4px 0; }
+.moon-control select { display: block; width: 100%; margin-top: 2px; }
+.moon-full h4 { margin: 12px 0 0; font-size: 0.85rem; color: #9fd8ff; }
+.moon-distance { margin: 0 0 4px; font-size: 0.7rem; }
+.moon-nights { margin: 4px 0 0; padding-left: 0; list-style: none; }
+.moon-night {
+  margin-bottom: 6px;
+  padding: 5px 7px;
+  border-radius: 5px;
+  border-left: 3px solid transparent;
+  font-size: 0.75rem;
+  line-height: 1.35;
+}
+.moon-night.moon-best { border-left-color: #ffd166; background: rgba(255, 209, 102, 0.1); }
+.moon-night.moon-good { border-left-color: #9fd8ff; background: rgba(159, 216, 255, 0.06); }
+.moon-night.moon-none { color: #8fa3b8; }
+.moon-night-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+.moon-line { display: block; }
+.moon-dim { color: #8fa3b8; }
+.moon-badge {
+  font-size: 0.65rem;
+  padding: 0 5px;
+  border-radius: 8px;
+  background: rgba(159, 216, 255, 0.2);
+  color: #cfe9ff;
+  margin-left: 4px;
+}
+.moon-badge-best { background: rgba(255, 209, 102, 0.3); color: #ffe6a8; }
+.moon-badge-super { background: rgba(255, 140, 90, 0.3); color: #ffd2bd; }
+.moon-badge-weekend { background: rgba(160, 230, 160, 0.2); color: #cdf2cd; }
+.moon-ics { margin-top: 4px; font-size: 0.7rem; }
+
 #weather-credit { color: #8fa3b8; font-size: 0.7rem; margin: 14px 0 0; }
 #weather-credit a { color: #9fd8ff; }
 
