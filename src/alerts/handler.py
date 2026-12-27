@@ -21,6 +21,12 @@ the topic. TTL clears the flags a week after the pass.
 
 Observer coordinates come from SSM at cold start (never code or env config —
 this repo is portfolio-bound and home coordinates stay out of it).
+
+The digest also carries the moon planner's nights (shared/moon.py, the same
+rules as frontend/moon.js): each full moon whose evening moonrise lands over
+the ocean gets one "book a table" note when it is 21 days out and one "check
+the clouds" note at 7 days. Claimed per full moon, not per night, so a run of
+four good nights is one email, not four on consecutive days.
 """
 
 import json
@@ -33,6 +39,7 @@ from boto3.dynamodb.conditions import Attr
 from skyfield.api import EarthSatellite, load
 from skyfield.iokit import load_file
 
+from shared.moon import MoonPlanner, compass_point
 from shared.passes import compute_passes
 
 # Rise/set threshold for humans: below ~10 deg a pass hides behind trees and
@@ -40,6 +47,11 @@ from shared.passes import compute_passes
 VIEWING_HORIZON_DEG = 10.0
 
 DEDUPE_TTL_DAYS = 7
+
+# Moon notes: 21 days is enough lead to book a beachfront table for a
+# popular night; 7 days is when a cloud forecast starts to mean something.
+MOON_BOOK_DAYS = 21
+MOON_CHECK_DAYS = 7
 
 # Alert copy is written for reading on a phone in the backyard, so times are
 # local to the observer. tzdata ships in the Lambda layer for zoneinfo.
@@ -131,6 +143,48 @@ def _visible_passes(start: datetime, hours: float) -> list[dict]:
     return found
 
 
+def _moon_groups(now: datetime) -> list[dict]:
+    """Full moons with at least one rated night, each with the stage due now.
+
+    stage "book" = its first rated night is 8-21 days out; "check" = 0-7.
+    Each full moon is claimed once per stage. When it is first seen inside
+    7 days (say, right after a deploy) the 21-day claim is taken silently so
+    it never sends a stale "book a table" afterwards.
+    """
+    lat, lon = _observer_coords()
+    planner = MoonPlanner(_ephemeris(), _timescale(), lat, lon)
+    arc = os.environ.get("MOON_OCEAN_ARC", "east")
+    # +5 days: a full moon's last rated night can sit up to ~4 nights after
+    # its first, and the group should be listed whole.
+    nights = [
+        n for n in planner.plan(now, MOON_BOOK_DAYS + 5, LOCAL_TZ, arc)
+        if n["rating"] != "none"
+    ]
+
+    by_full = {}
+    for n in nights:
+        by_full.setdefault(n["full_moon"], []).append(n)
+
+    today = now.astimezone(LOCAL_TZ).date()
+    due = []
+    for full, group in sorted(by_full.items()):
+        first = min(n["sunset"].astimezone(LOCAL_TZ).date() for n in group)
+        days_out = (first - today).days
+        full_iso = full.isoformat().replace("+00:00", "Z")
+        if days_out < 0:
+            continue
+        if days_out <= MOON_CHECK_DAYS:
+            _claim("MOON21", "MOON", full_iso)  # silently retire the earlier stage
+            stage = "check" if _claim("MOON7", "MOON", full_iso) else None
+        elif days_out <= MOON_BOOK_DAYS:
+            stage = "book" if _claim("MOON21", "MOON", full_iso) else None
+        else:
+            stage = None
+        if stage:
+            due.append({"stage": stage, "full_moon": full, "nights": group})
+    return due
+
+
 def _claim(kind: str, norad_id: str, rise_iso: str) -> bool:
     """Atomically claim a pass for `kind` ("ALERT"/"DIGEST"); False if taken."""
     rise = _parse_iso(rise_iso)
@@ -202,6 +256,47 @@ def _pass_body(p: dict) -> str:
     )
 
 
+def _moon_night_line(n: dict) -> str:
+    sunset = n["sunset"].astimezone(LOCAL_TZ)
+    gap = n["moonrise_gap_min"]
+    if n["evening_rise"]:
+        when = f"{abs(gap)} min {'after' if gap >= 0 else 'before'} sunset"
+        what = (
+            f"rises {_clock(n['moonrise'].astimezone(LOCAL_TZ))} "
+            f"{compass_point(n['moonrise_az'])} ({n['moonrise_az']:.0f}°), {when}"
+        )
+    else:
+        what = (
+            f"sets {_clock(n['moonset'].astimezone(LOCAL_TZ))} "
+            f"{compass_point(n['moonset_az'])} at dawn"
+        )
+    tags = [n["rating"].upper()] + (["weekend"] if n["weekend"] else [])
+    return f"  {_day(sunset)} — {what} [{', '.join(tags)}]"
+
+
+def _moon_section(group: dict) -> str:
+    full = group["full_moon"].astimezone(LOCAL_TZ)
+    nights = group["nights"]
+    supermoon = " (supermoon)" if nights[0]["supermoon"] else ""
+    if group["stage"] == "book":
+        lead = "About 3 weeks out: time to book a table facing the water."
+    else:
+        lead = "1 week out: check the cloud forecast in the Moon planner."
+    lines = [f"Full moon {_day(full)}{supermoon}, over the water:"]
+    lines += [_moon_night_line(n) for n in nights]
+    lines += ["", lead]
+    return "\n".join(lines)
+
+
+def _moon_subject(group: dict) -> str:
+    best = next((n for n in group["nights"] if n["rating"] == "best"), group["nights"][0])
+    kind = "Supermoon" if best["supermoon"] else "Full moon"
+    verb = "rises" if best["evening_rise"] else "sets"
+    day = _day(best["sunset"].astimezone(LOCAL_TZ))
+    action = "book a table" if group["stage"] == "book" else "check the clouds"
+    return f"{kind} {verb} over the water {day} — {action}"
+
+
 def _digest_subject(passes: list[dict], hours: float) -> str:
     count = len(passes)
     days = max(1, round(hours / 24))
@@ -252,11 +347,23 @@ def _digest(now: datetime) -> dict:
         for p in _visible_passes(now, hours)
         if _claim("DIGEST", p["norad_id"], p["rise"])
     ]
-    if not fresh:
+    moon = _moon_groups(now)
+    if not fresh and not moon:
         return {"mode": "digest", "messages_published": 0}
 
-    _publish(_digest_subject(fresh, hours), _digest_body(fresh))
-    return {"mode": "digest", "messages_published": 1, "passes": len(fresh)}
+    # Moon news leads: it is the time-sensitive part (a reservation), and
+    # the passes section still follows when there is one.
+    sections = [_moon_section(g) for g in moon]
+    if fresh:
+        sections.append(_digest_body(fresh))
+    subject = _moon_subject(moon[0]) if moon else _digest_subject(fresh, hours)
+    _publish(subject, "\n\n".join(sections))
+    return {
+        "mode": "digest",
+        "messages_published": 1,
+        "passes": len(fresh),
+        "moon_notes": len(moon),
+    }
 
 
 def handler(event, context):

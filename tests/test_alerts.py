@@ -32,6 +32,9 @@ def alerts_env(monkeypatch):
     # Sentinel: compute_passes is stubbed in these tests, so the ephemeris
     # is passed around but never used — keeps tests free of the 17 MB file.
     monkeypatch.setattr(alerts_handler, "_eph", object())
+    # The digest also asks the moon planner for nights; default to none so
+    # the pass tests above see exactly the behavior they always did.
+    stub_moon(monkeypatch, [])
 
 
 def setup_aws(monkeypatch):
@@ -89,6 +92,39 @@ def make_pass(rise: datetime, peak_deg=65.0, visible=True, duration_min=6):
         "direction": "SSE",
         "visible": visible,
     }
+
+
+def make_night(sunset: datetime, full_moon: datetime, rating="best",
+               gap_min=20, supermoon=True, weekend=False):
+    """A shared.moon night dict, as MoonPlanner.plan() returns it."""
+    return {
+        "offset": 0,
+        "full_moon": full_moon,
+        "distance_km": 357_000.0 if supermoon else 380_000.0,
+        "supermoon": supermoon,
+        "sunset": sunset,
+        "moonrise": sunset + timedelta(minutes=gap_min),
+        "moonrise_az": 69.0,
+        "moonrise_gap_min": gap_min,
+        "moonset": sunset + timedelta(hours=13),
+        "moonset_az": 290.0,
+        "sunrise": sunset + timedelta(hours=12, minutes=30),
+        "evening_rise": rating != "none",
+        "dawn_set": False,
+        "rating": rating,
+        "weekend": weekend,
+    }
+
+
+def stub_moon(monkeypatch, nights):
+    class FakeMoonPlanner:
+        def __init__(self, eph, ts, lat, lon):
+            pass
+
+        def plan(self, start, days, tz, arc_name="east"):
+            return [n for n in nights if start <= n["sunset"] <= start + timedelta(days=days)]
+
+    monkeypatch.setattr(alerts_handler, "MoonPlanner", FakeMoonPlanner)
 
 
 def stub_passes(monkeypatch, passes):
@@ -236,3 +272,94 @@ def test_unknown_mode_raises():
 def test_clock_formats_without_platform_flags():
     assert alerts_handler._clock(datetime(2026, 7, 18, 21, 14)) == "9:14 PM"
     assert alerts_handler._clock(datetime(2026, 7, 18, 0, 5)) == "12:05 AM"
+
+
+# --- moon notes in the digest -------------------------------------------------
+
+
+def _moon_group(days_out: float):
+    now = datetime.now(timezone.utc)
+    full = now + timedelta(days=days_out + 1)
+    return [
+        make_night(now + timedelta(days=days_out), full, rating="good", gap_min=-40),
+        make_night(now + timedelta(days=days_out + 1), full, rating="best", weekend=True),
+        make_night(now + timedelta(days=days_out + 2), full, rating="good", gap_min=95),
+    ]
+
+
+@mock_aws
+def test_digest_books_a_table_three_weeks_out(monkeypatch):
+    _, queue_url = setup_aws(monkeypatch)
+    stub_passes(monkeypatch, [])
+    stub_moon(monkeypatch, _moon_group(days_out=20.5))
+
+    result = alerts_handler.handler({"mode": "digest"}, None)
+
+    assert result["messages_published"] == 1
+    assert result["moon_notes"] == 1
+    (message,) = delivered_messages(queue_url)
+    assert message["Subject"].startswith("Supermoon rises over the water")
+    assert message["Subject"].endswith("book a table")
+    body = message["Message"]
+    # One email for the whole full moon, every rated night listed.
+    assert body.count("[") == 3
+    assert "[BEST, weekend]" in body
+    assert "40 min before sunset" in body
+    assert "book a table" in body
+
+
+@mock_aws
+def test_digest_moon_note_is_once_per_stage(monkeypatch):
+    _, queue_url = setup_aws(monkeypatch)
+    stub_passes(monkeypatch, [])
+    stub_moon(monkeypatch, _moon_group(days_out=20.5))
+
+    first = alerts_handler.handler({"mode": "digest"}, None)
+    second = alerts_handler.handler({"mode": "digest"}, None)
+
+    assert first["messages_published"] == 1
+    assert second["messages_published"] == 0
+    assert len(delivered_messages(queue_url)) == 1
+
+
+@mock_aws
+def test_digest_week_out_says_check_clouds_and_retires_the_booking_note(monkeypatch):
+    _, queue_url = setup_aws(monkeypatch)
+    stub_passes(monkeypatch, [])
+    stub_moon(monkeypatch, _moon_group(days_out=6.5))
+
+    first = alerts_handler.handler({"mode": "digest"}, None)
+    second = alerts_handler.handler({"mode": "digest"}, None)
+
+    assert first["messages_published"] == 1
+    assert second["messages_published"] == 0
+    (message,) = delivered_messages(queue_url)
+    assert message["Subject"].endswith("check the clouds")
+    assert "cloud forecast" in message["Message"]
+
+
+@mock_aws
+def test_digest_ignores_moons_more_than_three_weeks_out(monkeypatch):
+    _, queue_url = setup_aws(monkeypatch)
+    stub_passes(monkeypatch, [])
+    stub_moon(monkeypatch, _moon_group(days_out=23))
+
+    result = alerts_handler.handler({"mode": "digest"}, None)
+
+    assert result["messages_published"] == 0
+
+
+@mock_aws
+def test_digest_combines_moon_note_and_passes(monkeypatch):
+    _, queue_url = setup_aws(monkeypatch)
+    stub_passes(monkeypatch, [make_pass(datetime.now(timezone.utc) + timedelta(hours=20))])
+    stub_moon(monkeypatch, _moon_group(days_out=20.5))
+
+    result = alerts_handler.handler({"mode": "digest"}, None)
+
+    assert result["messages_published"] == 1
+    assert result == {**result, "passes": 1, "moon_notes": 1}
+    (message,) = delivered_messages(queue_url)
+    # Moon leads (it's the time-sensitive part); passes follow.
+    body = message["Message"]
+    assert body.index("Full moon") < body.index("ISS (ZARYA)")

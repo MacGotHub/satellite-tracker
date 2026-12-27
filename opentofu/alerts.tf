@@ -38,6 +38,10 @@ data "archive_file" "alerts" {
     content  = file("${path.module}/../src/shared/passes.py")
     filename = "shared/passes.py"
   }
+  source {
+    content  = file("${path.module}/../src/shared/moon.py")
+    filename = "shared/moon.py"
+  }
 }
 
 resource "aws_iam_role" "alerts" {
@@ -108,6 +112,7 @@ resource "aws_lambda_function" "alerts" {
       MIN_PEAK_ELEVATION_DEG = tostring(local.alert_min_peak_elevation_deg)
       LEAD_MINUTES           = tostring(local.alert_lead_minutes)
       DIGEST_LOOKAHEAD_HOURS = tostring(local.digest_lookahead_hours)
+      MOON_OCEAN_ARC         = local.moon_ocean_arc
     }
   }
 
