@@ -603,6 +603,28 @@ Estimates are Derek's own, evening/weekend pace with Claude Code.
   double opt-in, coordinates rounded to 0.1°, unsubscribe, bot
   protection): deliberately deferred.
 
+- **Moon planner, Phase 2 + extras (branch `feature/moon-alerts-clouds-iss`,
+  stacked on `feature/moon-planner`, 2026-12-26, not yet merged):**
+  - **Digest moon notes:** `src/shared/moon.py` ports moon.js's rating rules
+    to Skyfield (matches the JS exactly on Dec 23 / Jan 22 / Feb 20). The 5
+    PM digest sends one "book a table" note per full moon at 21 days and
+    one "check the clouds" note at 7, claimed per full moon (`pk=MOON`,
+    `sk=MOON21#/MOON7#<full moon>`) so a run of good nights is one email.
+    Arc = `locals.moon_ocean_arc`.
+  - **Cloud go/no-go:** each rated night shows Open-Meteo low cloud at
+    moonrise (clear <=25%, iffy <=60%, else likely hidden), judged on LOW
+    cloud because a horizon bank is what hides a moonrise. Null past the
+    ~16-day forecast; flagged long-range past 7 days. Same single
+    Open-Meteo call as the time-zone lookup.
+  - **ISS crossing the moon:** `frontend/transit.js` finds 14-day closest
+    approaches and solves the nearest centerline spot (Gauss-Newton on the
+    signed cross-track miss). Verified against Skyfield: ISS within
+    0.003 deg of the moon's center at every solved spot, timing within
+    10 ms. Accuracy is limited by the ISS TLE (reboosts, along-track
+    drift), so the UI says to recheck a day or two before.
+  - **Not done:** clouds in the 7-day email (would need the Lambda to call
+    Open-Meteo); land/water check on centerline spots (some land offshore).
+
 ### Owner Prerequisites (not build tasks)
 - ~~Create GitHub repo `MacGotHub/satellite-tracker`~~ — done 2026-07-18,
   history pushed (was local-only for two days)
