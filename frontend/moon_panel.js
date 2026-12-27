@@ -16,7 +16,7 @@
  * rule as pass prediction since Phase 3.
  */
 
-import { createMoonPlanner, OCEAN_ARCS, buildIcs, compassPoint } from "./moon.js";
+import { createMoonPlanner, OCEAN_ARCS, buildIcs, compassPoint, cloudOutlook } from "./moon.js";
 
 // Pinned, same as satellite.js in app.js. Bump deliberately, and re-run
 // the planner check (Dec 23 2026 Fort Lauderdale: moonrise 5:13 PM ET,
@@ -45,27 +45,60 @@ function saveSettings(settings) {
 
 const browserZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
 
-// Round to ~1 km for the cache key, so small GPS jitter between calls
-// doesn't re-fetch.
-const zoneCache = new Map();
-async function lookupTimeZone(lat, lon) {
+// One Open-Meteo call per location gives both the observer's time zone
+// (timezone=auto) and 16 days of hourly cloud cover for the go/no-go line.
+// timeformat=unixtime keeps the hourly times as real instants, whatever
+// zone comes back. Cached ~1 h (forecasts update hourly) and keyed to
+// ~1 km, so small GPS jitter between calls doesn't re-fetch.
+const SITE_TTL_MS = 60 * 60_000;
+const siteCache = new Map();
+async function lookupSite(lat, lon) {
   const key = `${lat.toFixed(2)},${lon.toFixed(2)}`;
-  if (zoneCache.has(key)) return zoneCache.get(key);
+  const cached = siteCache.get(key);
+  if (cached && Date.now() - cached.fetchedAt < SITE_TTL_MS) return cached;
   try {
     const url =
       `https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}` +
-      `&daily=sunrise&forecast_days=1&timezone=auto`;
+      `&hourly=cloud_cover,cloud_cover_low&forecast_days=16` +
+      `&timezone=auto&timeformat=unixtime`;
     const res = await fetch(url);
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const { timezone } = await res.json();
+    const { timezone, hourly } = await res.json();
     // Validate before trusting it: Intl throws RangeError on an unknown zone.
     new Intl.DateTimeFormat("en-US", { timeZone: timezone });
-    zoneCache.set(key, timezone);
-    return timezone;
+    const site = { timeZone: timezone, hourly, fetchedAt: Date.now() };
+    siteCache.set(key, site);
+    return site;
   } catch (err) {
-    console.warn("moon planner: time zone lookup failed, using browser zone", err);
+    console.warn("moon planner: Open-Meteo lookup failed, using browser zone, no clouds", err);
     return null;
   }
+}
+
+const CLOUD_TEXT = {
+  clear: "looks clear",
+  iffy: "iffy",
+  blocked: "likely hidden",
+};
+
+// The go/no-go line for a rated night: clouds at the moment that matters
+// (the evening moonrise, or the dawn moonset on a west-facing beach).
+function cloudLine(night, hourly) {
+  const evening = night.eveningRise && night.riseOverOcean;
+  const at = evening ? night.moonrise : night.moonset;
+  if (!at) return null;
+  const outlook = cloudOutlook(hourly, at);
+  if (!outlook) {
+    return el("span", "moon-line moon-dim", "Cloud forecast shows up ~16 days out");
+  }
+  const line = el("span", `moon-line moon-cloud moon-cloud-${outlook.verdict}`);
+  line.append(el("strong", null, `Clouds: ${CLOUD_TEXT[outlook.verdict]}`));
+  line.append(document.createTextNode(
+    ` (low ${outlook.low}%` +
+    (outlook.total != null ? `, total ${outlook.total}%` : "") +
+    ` at ${evening ? "moonrise" : "moonset"})` +
+    (outlook.longRange ? " · long-range, check again closer in" : "")));
+  return line;
 }
 
 function fmtTime(date, timeZone) {
@@ -121,7 +154,7 @@ export function createMoonPanel() {
     return plannerPromise;
   }
 
-  function nightItem(night, fullMoon, timeZone, place) {
+  function nightItem(night, fullMoon, timeZone, place, hourly) {
     const li = el("li", `moon-night moon-${night.rating}`);
 
     const head = el("div", "moon-night-head");
@@ -143,6 +176,9 @@ export function createMoonPanel() {
     }
 
     if (night.rating !== "none") {
+      const clouds = cloudLine(night, hourly);
+      if (clouds) li.append(clouds);
+
       const btn = el("button", "moon-ics", "Add to calendar");
       btn.type = "button";
       btn.addEventListener("click", () => {
@@ -189,11 +225,13 @@ export function createMoonPanel() {
 
     let plan;
     let zone;
+    let hourly = null;
     let zoneNote = "";
     try {
-      const [p, z] = await Promise.all([planner(), lookupTimeZone(observer.lat, observer.lon)]);
-      zone = z || browserZone;
-      if (!z) zoneNote = " (your browser's zone; the location's zone lookup failed)";
+      const [p, site] = await Promise.all([planner(), lookupSite(observer.lat, observer.lon)]);
+      zone = site?.timeZone || browserZone;
+      hourly = site?.hourly || null;
+      if (!site) zoneNote = " (your browser's zone; the location lookup failed, so no cloud forecast)";
       plan = p.planFullMoons({
         lat: observer.lat,
         lon: observer.lon,
@@ -204,7 +242,8 @@ export function createMoonPanel() {
       if (seq !== renderSeq) return;
       statusEl.textContent =
         `Times in ${zone}${zoneNote}. Rated by moonrise between sunset and 2 AM ` +
-        `over the water; "Best" = within 45 min of sunset.`;
+        `over the water; "Best" = within 45 min of sunset. Clouds judged on ` +
+        `low cloud at the horizon, from Open-Meteo.`;
     } catch (err) {
       if (seq !== renderSeq) return;
       console.error("moon planner failed", err);
@@ -225,7 +264,7 @@ export function createMoonPanel() {
         section.append(el("p", "moon-dim", "The sun or moon doesn't rise and set here around this date."));
       } else {
         const ol = el("ol", "moon-nights");
-        for (const night of fm.nights) ol.append(nightItem(night, fm, zone, place));
+        for (const night of fm.nights) ol.append(nightItem(night, fm, zone, place, hourly));
         section.append(ol);
       }
       listEl.append(section);
