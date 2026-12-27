@@ -337,3 +337,6 @@ html, body, #globe {
   }
   #onboarding-dismiss { width: 100%; }
 }
+#moon-iss h4 { margin: 14px 0 0; font-size: 0.85rem; color: #9fd8ff; }
+#moon-iss-status { color: #8fa3b8; font-size: 0.75rem; margin: 6px 0; line-height: 1.35; }
+#moon-iss a { color: #9fd8ff; }

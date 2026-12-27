@@ -17,6 +17,7 @@
  */
 
 import { createMoonPlanner, OCEAN_ARCS, buildIcs, compassPoint, cloudOutlook } from "./moon.js";
+import { createTransitFinder } from "./transit.js";
 
 // Pinned, same as satellite.js in app.js. Bump deliberately, and re-run
 // the planner check (Dec 23 2026 Fort Lauderdale: moonrise 5:13 PM ET,
@@ -134,24 +135,96 @@ function downloadIcs(filename, ics) {
   setTimeout(() => URL.revokeObjectURL(url), 1_000);
 }
 
-export function createMoonPanel() {
+const ISS_TRANSIT_DAYS = 14; // past this, the ISS orbit is too uncertain
+const ISS_TRANSIT_MAX_KM = 250; // roughly a 2-3 hour drive
+
+function fmtSeconds(date, timeZone) {
+  return date.toLocaleTimeString("en-US", { timeZone, hour: "numeric", minute: "2-digit", second: "2-digit" });
+}
+
+/**
+ * @param {object} [deps]
+ * @param {object} [deps.satellite] satellite.js module (app.js already loads it)
+ * @param {() => object|null} [deps.getIssSatrec] current ISS satrec, or null
+ *   before the catalog has loaded
+ */
+export function createMoonPanel({ satellite = null, getIssSatrec = () => null } = {}) {
   const root = document.getElementById("moon-planner");
   const arcSelect = document.getElementById("moon-arc");
   const countSelect = document.getElementById("moon-count");
   const statusEl = document.getElementById("moon-status");
   const listEl = document.getElementById("moon-list");
+  const issStatusEl = document.getElementById("moon-iss-status");
+  const issListEl = document.getElementById("moon-iss-list");
 
   const settings = loadSettings();
   arcSelect.value = settings.arc in OCEAN_ARCS ? settings.arc : DEFAULT_SETTINGS.arc;
   countSelect.value = String(settings.count);
 
   let observer = null; // { lat, lon }
-  let plannerPromise = null;
+  let libPromise = null;
   let renderSeq = 0; // drops stale renders when inputs change mid-flight
+  let lastZone = browserZone;
 
-  function planner() {
-    plannerPromise ??= import(ASTRONOMY_ENGINE_URL).then((A) => createMoonPlanner(A));
-    return plannerPromise;
+  function astronomy() {
+    libPromise ??= import(ASTRONOMY_ENGINE_URL);
+    return libPromise;
+  }
+  const planner = () => astronomy().then((A) => createMoonPlanner(A));
+
+  function issItem(ev, timeZone) {
+    const li = el("li", `moon-night ${ev.transit ? "moon-best" : "moon-good"}`);
+    const head = el("div", "moon-night-head");
+    head.append(el("strong", null, `${fmtDay(ev.time, timeZone)}, ${fmtSeconds(ev.time, timeZone)}`));
+    head.append(el("span", `moon-badge${ev.transit ? " moon-badge-best" : ""}`,
+      ev.transit ? "From your spot!" : `${Math.round(ev.offsetKm)} km ${ev.centerline.compass}`));
+    head.append(el("span", "moon-badge", ev.daylight ? "Daytime sky" : "Night sky"));
+    li.append(head);
+
+    if (ev.transit) {
+      li.append(el("span", "moon-line", "Crosses the moon's face as seen from your location."));
+    } else {
+      const line = el("span", "moon-line",
+        `Centerline ${Math.round(ev.offsetKm)} km ${ev.centerline.compass} of you, at ` +
+        `${ev.centerline.lat.toFixed(3)}, ${ev.centerline.lon.toFixed(3)} `);
+      const map = el("a", null, "(map)");
+      map.href = `https://www.google.com/maps?q=${ev.centerline.lat.toFixed(4)},${ev.centerline.lon.toFixed(4)}`;
+      map.target = "_blank";
+      map.rel = "noopener";
+      line.append(map);
+      li.append(line);
+    }
+    li.append(el("span", "moon-line moon-dim",
+      `Moon ${Math.round(ev.moonElevationDeg)}° up · ISS ${Math.round(ev.issRangeKm)} km away` +
+      (ev.durationS ? ` · lasts ~${ev.durationS.toFixed(1)} s` : "")));
+    return li;
+  }
+
+  async function renderIss(seq, timeZone) {
+    issListEl.replaceChildren();
+    const satrec = getIssSatrec();
+    if (!satellite || !satrec) {
+      issStatusEl.textContent = "Waiting for the ISS orbit to load…";
+      return;
+    }
+    let events;
+    try {
+      const finder = createTransitFinder(satellite, await astronomy());
+      events = finder.findMoonApproaches({
+        satrec, lat: observer.lat, lon: observer.lon,
+        days: ISS_TRANSIT_DAYS, maxOffsetKm: ISS_TRANSIT_MAX_KM,
+      });
+    } catch (err) {
+      console.error("ISS transit search failed", err);
+      if (seq === renderSeq) issStatusEl.textContent = "Couldn't compute ISS crossings.";
+      return;
+    }
+    if (seq !== renderSeq) return;
+    issStatusEl.textContent = events.length
+      ? "From the ISS orbit loaded now. Times and centerlines shift with each orbit " +
+        "update and ISS reboost, so check again a day or two before."
+      : `No ISS crossings within ${ISS_TRANSIT_MAX_KM} km of you in the next ${ISS_TRANSIT_DAYS} days.`;
+    for (const ev of events) issListEl.append(issItem(ev, timeZone));
   }
 
   function nightItem(night, fullMoon, timeZone, place, hourly) {
@@ -219,6 +292,8 @@ export function createMoonPanel() {
     listEl.replaceChildren();
     if (!observer) {
       statusEl.textContent = "Set your observer location above to plan moonrises there.";
+      issStatusEl.textContent = "";
+      issListEl.replaceChildren();
       return;
     }
     statusEl.textContent = "Computing…";
@@ -248,7 +323,7 @@ export function createMoonPanel() {
       if (seq !== renderSeq) return;
       console.error("moon planner failed", err);
       statusEl.textContent = "Couldn't load the moon planner (astronomy library didn't load). Try again later.";
-      plannerPromise = null; // allow a retry on next open
+      libPromise = null; // allow a retry on next open
       return;
     }
 
@@ -269,6 +344,8 @@ export function createMoonPanel() {
       }
       listEl.append(section);
     }
+    lastZone = zone;
+    renderIss(seq, zone);
   }
 
   function onSettingsChange() {
@@ -283,6 +360,11 @@ export function createMoonPanel() {
     setObserver(lat, lon) {
       observer = { lat, lon };
       render();
+    },
+    // app.js calls this after each catalog refresh: the ISS orbit may have
+    // just arrived (first load) or been updated.
+    issOrbitUpdated() {
+      if (root.open && observer) renderIss(renderSeq, lastZone);
     },
   };
 }

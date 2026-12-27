@@ -231,6 +231,10 @@ async function refreshCatalog() {
 
     statusEl.textContent = `${catalog.size} satellites tracked, ${bulkCatalog.length} in swarm · TLEs updated ${new Date().toLocaleTimeString()}`;
     populateFinder();
+    // moonPanel is declared further down, but this line only runs after
+    // the fetch above resolves, long after the module has finished
+    // evaluating, so it is always initialized by then.
+    moonPanel.issOrbitUpdated();
   } catch (err) {
     // Keep whatever catalog we already have — stale-but-working beats
     // blanking the globe over a transient network blip.
@@ -551,7 +555,10 @@ let activeObserver = null; // { lat, lon, source }
 // Created here, before anything can call setActiveObserver(), so the
 // persisted location at startup reaches it too. It does no work (no
 // library load, no fetch) until its panel is opened.
-const moonPanel = createMoonPanel();
+const moonPanel = createMoonPanel({
+  satellite,
+  getIssSatrec: () => catalog.get("25544")?.satrec ?? null,
+});
 
 function setActiveObserver(lat, lon, source) {
   activeObserver = { lat, lon, source };
